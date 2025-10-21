@@ -1,0 +1,374 @@
+# MobileEarner
+"""
+Dog King Slots
+Dependencies:
+    pip install python-telegram-bot==20.6a0
+Run:
+    - set BOT_TOKEN environment variable (or paste token into BOT_TOKEN below)
+    - python bot.py
+Notes:
+    - For Replit: put BOT_TOKEN into Secrets (key: BOT_TOKEN)
+"""
+
+import sqlite3
+import random
+import time
+import os
+from datetime import datetime, timedelta
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    ApplicationBuilder,
+    CommandHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+)
+
+# ------------------ CONFIG ------------------
+# You can either set BOT_TOKEN here directly (not recommended), or via environment variable BOT_TOKEN.
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "PASTE_YOUR_TOKEN_HERE_IF_NOT_USING_ENV")
+
+DB_PATH = "dogking_slots.db"
+
+SPIN_COST = 5              # cost in diamonds per spin (integer)
+INITIAL_DIAMONDS = 20      # starting diamonds for new users
+DAILY_BONUS_AMOUNT = 10    # diamonds awarded by /daily
+DAILY_COOLDOWN_HOURS = 20  # hours between daily claimable times
+
+# Payout multipliers relative to SPIN_COST
+PAYOUTS = {
+    "three_same": 40,      # multiplier for 3-in-line
+    "two_same": 6,         # multiplier for 2-in-line
+    "crown_center": 12,    # special if center is crown
+}
+
+# Slot symbols (feel free to change)
+SYMBOLS = ["🐶", "👑", "💎", "🐾", "💰", "🌟"]
+
+# Toggle features
+ENABLE_LEADERBOARD = True
+ENABLE_DAILY_BONUS = True
+
+# Admin user IDs (list of Telegram user IDs who can use /add)
+ADMINS = []  # e.g. [123456789]
+
+# ------------------ DATABASE ------------------
+conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+cur = conn.cursor()
+
+cur.execute(
+    """
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    first_name TEXT,
+    diamonds INTEGER DEFAULT 0,
+    crowns INTEGER DEFAULT 0,
+    cash REAL DEFAULT 0.0,
+    last_daily INTEGER DEFAULT 0
+)
+"""
+)
+conn.commit()
+
+
+def get_user(user_id: int):
+    cur.execute(
+        "SELECT user_id, username, first_name, diamonds, crowns, cash, last_daily FROM users WHERE user_id = ?",
+        (user_id,),
+    )
+    row = cur.fetchone()
+    if row:
+        return {
+            "user_id": row[0],
+            "username": row[1] or "",
+            "first_name": row[2] or "",
+            "diamonds": int(row[3]),
+            "crowns": int(row[4]),
+            "cash": float(row[5]),
+            "last_daily": int(row[6]),
+        }
+    return None
+
+
+def create_user_if_missing(user_id: int, username: str, first_name: str):
+    if get_user(user_id) is None:
+        cur.execute(
+            "INSERT INTO users (user_id, username, first_name, diamonds, crowns, cash, last_daily) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (user_id, username, first_name, INITIAL_DIAMONDS, 0, 0.0, 0),
+        )
+        conn.commit()
+
+
+def update_user(user_id: int, **kwargs):
+    # kwargs can be diamonds, crowns, cash, last_daily, username, first_name
+    user = get_user(user_id)
+    if not user:
+        return
+    diamonds = kwargs.get("diamonds", user["diamonds"])
+    crowns = kwargs.get("crowns", user["crowns"])
+    cash = kwargs.get("cash", user["cash"])
+    last_daily = kwargs.get("last_daily", user["last_daily"])
+    username = kwargs.get("username", user["username"])
+    first_name = kwargs.get("first_name", user["first_name"])
+    cur.execute(
+        "UPDATE users SET diamonds = ?, crowns = ?, cash = ?, last_daily = ?, username = ?, first_name = ? WHERE user_id = ?",
+        (int(diamonds), int(crowns), float(cash), int(last_daily), username, first_name, user_id),
+    )
+    conn.commit()
+
+
+# ------------------ SLOT LOGIC ------------------
+def spin_once():
+    # Create 3x3 grid: rows of symbols
+    cols = []
+    for _ in range(3):
+        col = [random.choice(SYMBOLS) for _ in range(3)]
+        cols.append(col)
+    rows = [[cols[c][r] for c in range(3)] for r in range(3)]
+    return cols, rows
+
+
+def evaluate(rows):
+    # Evaluate the middle row (classic payline) and center crown
+    mid = rows[1]  # middle row
+    center = rows[1][1]
+    # Three same
+    if mid[0] == mid[1] == mid[2]:
+        return ("three_same", mid[1])
+    # Two same (any pair in the middle row)
+    if mid[0] == mid[1] or mid[1] == mid[2] or mid[0] == mid[2]:
+        return ("two_same", mid[1])
+    # Center crown special
+    if center == "👑":
+        return ("crown_center", center)
+    return (None, None)
+
+
+def build_display(rows):
+    # Represent grid neatly
+    return "\n".join("  ".join(row) for row in rows)
+
+
+# ------------------ HELPERS ------------------
+def safe_int(v):
+    try:
+        return int(v)
+    except Exception:
+        return 0
+
+
+# ------------------ BOT HANDLERS ------------------
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    create_user_if_missing(user.id, user.username or "", user.first_name or "")
+    u = get_user(user.id)
+    welcome = (
+        f"👑 Welcome to *Dog King Slots*!\n\n"
+        f"Hello, {u['first_name'] or 'Player'} — your starting Diamonds: *{u['diamonds']}*.\n\n"
+        "Commands:\n"
+        "/spin - Play a 3x3 slot (costs diamonds)\n"
+        "/balance - Show your diamonds, crowns, and cash\n"
+    )
+    if ENABLE_DAILY_BONUS:
+        welcome += "/daily - Claim daily diamonds bonus\n"
+    if ENABLE_LEADERBOARD:
+        welcome += "/leaderboard - See top players\n"
+    welcome += "\nGood luck! 🎰"
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("Spin 🎰", callback_data="spin_now")]])
+    await update.message.reply_text(welcome, reply_markup=kb)
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    help_text = (
+        "Dog King Slots — Help\n\n"
+        "/start - Welcome message\n"
+        "/spin - Spin the slots (costs diamonds)\n"
+        "/balance - Show your balance\n"
+        "/daily - Claim daily free diamonds (if enabled)\n"
+        "/leaderboard - Top players (if enabled)\n"
+        "/help - This message\n\n"
+        "Spin logic: middle row is the main payline. Match 3 for jackpot.\n"
+    )
+    await update.message.reply_text(help_text)
+
+
+async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    create_user_if_missing(user.id, user.username or "", user.first_name or "")
+    u = get_user(user.id)
+    text = (
+        f"🔹 *{u['first_name'] or 'Player'}*, here is your balance:\n\n"
+        f"💎 Diamonds: *{u['diamonds']}*\n"
+        f"👑 Crowns: *{u['crowns']}*\n"
+        f"💵 Cash: ${u['cash']:.2f}\n"
+    )
+    await update.message.reply_text(text)
+
+
+async def spin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    create_user_if_missing(user.id, user.username or "", user.first_name or "")
+    kb = InlineKeyboardMarkup(
+        [[InlineKeyboardButton(f"Spin for {SPIN_COST} 💎", callback_data="spin_now")]]
+    )
+    await update.message.reply_text("Ready to spin? Press below:", reply_markup=kb)
+
+
+async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    create_user_if_missing(user.id, user.username or "", user.first_name or "")
+    u = get_user(user.id)
+
+    if query.data == "spin_now":
+        if u["diamonds"] < SPIN_COST:
+            await query.edit_message_text("❌ Not enough Diamonds. Use /daily or /add (admin) to get more.")
+            return
+
+        # Deduct cost
+        new_d = u["diamonds"] - SPIN_COST
+        update_user(user.id, diamonds=new_d)
+
+        cols, rows = spin_once()
+        display = build_display(rows)
+        result_type, symbol = evaluate(rows)
+
+        reward_message = "No win this time. Try again!"
+        diamonds_gain = 0
+        crowns_gain = 0
+
+        if result_type == "three_same":
+            multiplier = PAYOUTS.get("three_same", 40)
+            # reward = SPIN_COST * multiplier
+            diamonds_gain = SPIN_COST * multiplier
+            reward_message = f"🎉 JACKPOT! Three {symbol} in the middle — You win {diamonds_gain} diamonds!"
+            if symbol == "👑":
+                crowns_gain = 1
+        elif result_type == "two_same":
+            multiplier = PAYOUTS.get("two_same", 6)
+            diamonds_gain = SPIN_COST * multiplier
+            reward_message = f"✨ Nice! Two of a kind — You win {diamonds_gain} diamonds!"
+        elif result_type == "crown_center":
+            multiplier = PAYOUTS.get("crown_center", 12)
+            diamonds_gain = SPIN_COST * multiplier
+            crowns_gain = 1
+            reward_message = f"👑 Center Crown! You win {diamonds_gain} diamonds and 1 crown!"
+
+        # Update DB with wins
+        if diamonds_gain or crowns_gain:
+            cur_user = get_user(user.id)
+            update_user(
+                user.id,
+                diamonds=cur_user["diamonds"] + diamonds_gain,
+                crowns=cur_user["crowns"] + crowns_gain,
+            )
+
+        final = get_user(user.id)
+        result_text = (
+            f"🎰 Result:\n\n{display}\n\n"
+            f"{reward_message}\n\n"
+            f"💎 Diamonds: *{final['diamonds']}*    👑 Crowns: *{final['crowns']}*\n"
+            f"Spin cost: {SPIN_COST} diamonds"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("Spin again 🔁", callback_data="spin_now")],
+                [InlineKeyboardButton("Balance ⚖️", callback_data="show_balance")],
+            ]
+        )
+        await query.edit_message_text(result_text, reply_markup=kb)
+
+    elif query.data == "show_balance":
+        u = get_user(user.id)
+        await query.edit_message_text(f"💎 Diamonds: {u['diamonds']}\n👑 Crowns: {u['crowns']}\n💵 Cash: ${u['cash']:.2f}")
+
+
+async def daily_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not ENABLE_DAILY_BONUS:
+        await update.message.reply_text("Daily bonus is disabled by the bot owner.")
+        return
+    user = update.effective_user
+    create_user_if_missing(user.id, user.username or "", user.first_name or "")
+    u = get_user(user.id)
+    now_ts = int(time.time())
+    last = int(u["last_daily"] or 0)
+    cooldown = DAILY_COOLDOWN_HOURS * 3600
+    if now_ts - last < cooldown:
+        remaining = cooldown - (now_ts - last)
+        hrs = remaining // 3600
+        mins = (remaining % 3600) // 60
+        await update.message.reply_text(f"⏳ You can claim next daily bonus in {hrs}h {mins}m.")
+        return
+
+    # Give daily
+    update_user(user.id, diamonds=u["diamonds"] + DAILY_BONUS_AMOUNT, last_daily=now_ts)
+    await update.message.reply_text(f"🎁 Daily bonus claimed! You received {DAILY_BONUS_AMOUNT} diamonds.")
+
+
+async def leaderboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not ENABLE_LEADERBOARD:
+        await update.message.reply_text("Leaderboard is disabled.")
+        return
+    # Top by diamonds
+    cur.execute("SELECT first_name, diamonds FROM users ORDER BY diamonds DESC LIMIT 10")
+    rows = cur.fetchall()
+    if not rows:
+        await update.message.reply_text("No players yet.")
+        return
+    lines = ["🏆 *Top Players by Diamonds*"]
+    rank = 1
+    for r in rows:
+        name = r[0] or "Player"
+        diamonds = int(r[1])
+        lines.append(f"{rank}. {name} — {diamonds} 💎")
+        rank += 1
+    await update.message.reply_text("\n".join(lines))
+
+
+async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Admin-only to add diamonds: /add <amount>
+    user = update.effective_user
+    if user.id not in ADMINS:
+        await update.message.reply_text("You are not authorized to use this command.")
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: /add <amount> <optional_user_id>")
+        return
+    amount = safe_int(context.args[0])
+    target_id = user.id
+    if len(context.args) >= 2:
+        try:
+            target_id = int(context.args[1])
+        except Exception:
+            pass
+    create_user_if_missing(target_id, "", "")
+    t = get_user(target_id)
+    update_user(target_id, diamonds=t["diamonds"] + amount)
+    await update.message.reply_text(f"Added {amount} diamonds to user {target_id}.")
+
+
+# ------------------ MAIN ------------------
+def main():
+    if BOT_TOKEN == "" or BOT_TOKEN == "PASTE_YOUR_TOKEN_HERE_IF_NOT_USING_ENV":
+        print("ERROR: set your BOT_TOKEN environment variable or paste it into the script.")
+        return
+
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("balance", balance_cmd))
+    app.add_handler(CommandHandler("spin", spin_cmd))
+    app.add_handler(CommandHandler("daily", daily_cmd))
+    app.add_handler(CommandHandler("leaderboard", leaderboard_cmd))
+    app.add_handler(CommandHandler("add", add_cmd))
+    app.add_handler(CallbackQueryHandler(callback_query_handler))
+
+    print("✅ Dog King Slots bot starting...")
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
